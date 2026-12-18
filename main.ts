@@ -1,123 +1,133 @@
 // Fast bulk IBAN checksum validator — Node.js, standard library only.
-// Reads /input/<id>.in, writes /output/<id>.out.
-// One answer line per input line: '<CC> VALID' or '<CC> INVALID'.
+// Optimized: division-free mod-97 via lookup tables, no per-line allocations.
 
 import { readFileSync, readdirSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Map letter -> numeric value (A=10, ..., Z=35), index 0..25 for 'A'..'Z'
-const LETTER_VAL = new Uint8Array(26);
-for (let i = 0; i < 26; i++) LETTER_VAL[i] = 10 + i;
-
-function isAlnumUpper(c: number): boolean {
-  return (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39); // A-Z, 0-9
+// Precompute mod-97 transitions:
+//   MOD1[r * 10 + d] = (r * 10 + d) % 97   for digit d (0-9)
+//   MOD2[r * 100 + v] = (r * 100 + v) % 97 for letter value v (10-35)
+const MOD1 = new Uint8Array(970);
+const MOD2 = new Uint16Array(9700);
+for (let r = 0; r < 97; r++) {
+  for (let d = 0; d <= 9; d++) MOD1[r * 10 + d] = (r * 10 + d) % 97;
+  for (let v = 0; v <= 99; v++) MOD2[r * 100 + v] = (r * 100 + v) % 97;
 }
 
-function validateIban(bytes: Uint8Array, start: number, end: number): boolean {
-  const len = end - start;
+const UA = 0x41, UZ = 0x5A, D0 = 0x30, D9 = 0x39, SP = 0x20;
+
+function isUA(c: number): boolean { return c >= UA && c <= UZ; }
+function isD(c: number): boolean { return c >= D0 && c <= D9; }
+function isAl(c: number): boolean { return isUA(c) || isD(c); }
+
+// Validate a space-stripped, uppercased byte array.
+// Returns true if valid IBAN per the brief's rules.
+function validateIban(cb: number[], len: number): boolean {
   if (len < 15 || len > 34) return false;
-
-  const c0 = bytes[start];
-  const c1 = bytes[start + 1];
-  if (!(c0 >= 0x41 && c0 <= 0x5A)) return false;
-  if (!(c1 >= 0x41 && c1 <= 0x5A)) return false;
-
-  if (!(bytes[start + 2] >= 0x30 && bytes[start + 2] <= 0x39)) return false;
-  if (!(bytes[start + 3] >= 0x30 && bytes[start + 3] <= 0x39)) return false;
-
-  for (let i = start + 4; i < end; i++) {
-    const c = bytes[i];
-    if (!isAlnumUpper(c)) return false;
-  }
+  if (!isUA(cb[0]) || !isUA(cb[1])) return false;
+  if (!isD(cb[2]) || !isD(cb[3])) return false;
+  for (let k = 4; k < len; k++) if (!isAl(cb[k])) return false;
 
   let rem = 0;
-  for (let i = start + 4; i < end; i++) {
-    const c = bytes[i];
-    if (c >= 0x41 && c <= 0x5A) {
-      const v = LETTER_VAL[c - 0x41];
-      rem = (rem * 100 + v) % 97;
-    } else {
-      rem = (rem * 10 + (c - 0x30)) % 97;
-    }
+  for (let k = 4; k < len; k++) {
+    const c = cb[k];
+    rem = c >= UA ? MOD2[rem * 100 + (c - UA + 10)] : MOD1[rem * 10 + (c - D0)];
   }
-  for (let i = start; i < start + 4; i++) {
-    const c = bytes[i];
-    if (c >= 0x41 && c <= 0x5A) {
-      const v = LETTER_VAL[c - 0x41];
-      rem = (rem * 100 + v) % 97;
-    } else {
-      rem = (rem * 10 + (c - 0x30)) % 97;
-    }
+  for (let k = 0; k < 4; k++) {
+    const c = cb[k];
+    rem = c >= UA ? MOD2[rem * 100 + (c - UA + 10)] : MOD1[rem * 10 + (c - D0)];
   }
-
   return rem === 1;
 }
 
 function processInput(input: Uint8Array): string {
-  const lines: string[] = [];
-  let lineStart = 0;
   const n = input.length;
+  const out: string[] = [];
+  let ls = 0;
 
   for (let i = 0; i <= n; i++) {
     if (i === n || input[i] === 0x0A) {
-      if (i === n && lineStart === n) continue; // trailing LF starts no further line
-      const cleaned: number[] = [];
-      for (let j = lineStart; j < i; j++) {
+      if (i === n && ls === n) { ls = i + 1; continue; }
+
+      // Single pass: strip spaces, uppercase, build cleaned array
+      let cl = 0;
+      const cleaned = new Uint8Array(i - ls);
+      let c0 = 0, c1 = 0;
+      for (let j = ls; j < i; j++) {
         let c = input[j];
-        if (c === 0x20) continue;
+        if (c === SP) continue;
         if (c >= 0x61 && c <= 0x7A) c -= 0x20;
-        cleaned.push(c);
+        cleaned[cl++] = c;
+        if (cl === 1) c0 = c;
+        if (cl === 2) c1 = c;
       }
 
-      if (cleaned.length === 0) {
-        lines.push('XX INVALID');
-        lineStart = i + 1;
+      // XX INVALID only when fewer than 2 leading ASCII letters
+      if (cl === 0 || !isUA(c0) || !isUA(c1)) {
+        out.push('XX INVALID');
+        ls = i + 1;
         continue;
       }
 
-      const c0 = cleaned[0];
-      const c1 = cleaned.length >= 2 ? cleaned[1] : 0;
-      if (!(c0 >= 0x41 && c0 <= 0x5A) || !(c1 >= 0x41 && c1 <= 0x5A)) {
-        lines.push('XX INVALID');
-        lineStart = i + 1;
-        continue;
-      }
-
+      // CC is valid: use it for all subsequent INVALID outputs
       const cc = String.fromCharCode(c0, c1);
-      const cleanBuf = Uint8Array.from(cleaned);
-      const valid = validateIban(cleanBuf, 0, cleanBuf.length);
 
-      lines.push(`${cc} ${valid ? 'VALID' : 'INVALID'}`);
-      lineStart = i + 1;
+      // Length check
+      if (cl < 15 || cl > 34) {
+        out.push(`${cc} INVALID`);
+        ls = i + 1;
+        continue;
+      }
+
+      // Pattern check: [A-Z]{2}\d{2}[A-Z0-9]+
+      if (!isD(cleaned[2]) || !isD(cleaned[3])) {
+        out.push(`${cc} INVALID`);
+        ls = i + 1;
+        continue;
+      }
+
+      let ok = true;
+      for (let k = 4; k < cl; k++) {
+        const c = cleaned[k];
+        if (!isUA(c) && !isD(c)) { ok = false; break; }
+      }
+      if (!ok) {
+        out.push(`${cc} INVALID`);
+        ls = i + 1;
+        continue;
+      }
+
+      // Compute mod-97: chars 4..end-1, then chars 0..3 (rotated)
+      let rem = 0;
+      for (let k = 4; k < cl; k++) {
+        const c = cleaned[k];
+        rem = c >= UA ? MOD2[rem * 100 + (c - UA + 10)] : MOD1[rem * 10 + (c - D0)];
+      }
+      for (let k = 0; k < 4; k++) {
+        const c = cleaned[k];
+        rem = c >= UA ? MOD2[rem * 100 + (c - UA + 10)] : MOD1[rem * 10 + (c - D0)];
+      }
+
+      out.push(`${cc} ${rem === 1 ? 'VALID' : 'INVALID'}`);
+      ls = i + 1;
     }
   }
 
-  return lines.join('\n') + '\n';
+  return out.join('\n') + '\n';
 }
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
 if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true });
 
 let inputFile: string | null = null;
 try {
   const files = readdirSync(inputDir);
-  for (const f of files) {
-    if (f.endsWith('.in')) {
-      inputFile = join(inputDir, f);
-      break;
-    }
-  }
-} catch {
-  inputFile = join(inputDir, 'input.in');
-}
+  for (const f of files) { if (f.endsWith('.in')) { inputFile = join(inputDir, f); break; } }
+} catch { inputFile = join(inputDir, 'input.in'); }
 
-const inputBytes = readFileSync(inputFile!);
-const output = processInput(inputBytes);
-
-const inputBase = inputFile!.split('/').pop()!;
-const outputBase = inputBase.replace(/\.in$/, '.out');
-writeFileSync(join(outputDir, outputBase), output);
-
-console.log(`Processed ${inputBase} -> ${outputBase}`);
+const bytes = readFileSync(inputFile!);
+const out = processInput(bytes);
+const base = inputFile!.split('/').pop()!;
+writeFileSync(join(outputDir, base.replace(/\.in$/, '.out')), out);
+console.log(`Processed ${base}`);
